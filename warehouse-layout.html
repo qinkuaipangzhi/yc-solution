@@ -1265,15 +1265,21 @@
             const receiveOperTimeHours = receiveDockOperTime / 60;
             const receiveTrucksPerDock = (dockAvailableHours / receiveOperTimeHours) * dockUtilFactor;
             const receiveCapacityPerDock = receiveTrucksPerDock * receiveAvgLoad;
-            const receiveRawDocks = Math.ceil(receiveFlow / receiveCapacityPerDock);
-            const receiveDocks = Math.max(1, receiveRawDocks);
+            // 仅当收货流量 > 0 时才需要收货道口
+            let receiveDocks = 0;
+            if (receiveFlow > 0 && receiveCapacityPerDock > 0) {
+                receiveDocks = Math.max(1, Math.ceil(receiveFlow / receiveCapacityPerDock));
+            }
 
             // 发货道口
             const shipOperTimeHours = shipDockOperTime / 60;
             const shipTrucksPerDock = (dockAvailableHours / shipOperTimeHours) * dockUtilFactor;
             const shipCapacityPerDock = shipTrucksPerDock * shipAvgLoad;
-            const shipRawDocks = Math.ceil(shipFlow / shipCapacityPerDock);
-            const shipDocks = Math.max(1, shipRawDocks);
+            // 仅当发货流量 > 0 时才需要发货道口
+            let shipDocks = 0;
+            if (shipFlow > 0 && shipCapacityPerDock > 0) {
+                shipDocks = Math.max(1, Math.ceil(shipFlow / shipCapacityPerDock));
+            }
 
             // 总道口数
             const totalDocks = receiveDocks + shipDocks;
@@ -1287,15 +1293,21 @@
             // ===== 设备需求 =====
             const forkliftWorkload = fullInbound + fullOutbound + repackVolume * 0.6;
             const forkliftDailyCapacity = adjForkliftEff * equipWorkHours * (forkliftUtil / 100);
-            let forkliftCount = Math.ceil(forkliftWorkload / forkliftDailyCapacity);
-            forkliftCount = Math.max(1, forkliftCount);
-            forkliftCount = Math.ceil(forkliftCount * equipBackupFactor);
+            // 仅当有铲车作业量时才需要铲车
+            let forkliftCount = 0;
+            if (forkliftWorkload > 0 && forkliftDailyCapacity > 0) {
+                forkliftCount = Math.max(1, Math.ceil(forkliftWorkload / forkliftDailyCapacity));
+                forkliftCount = Math.ceil(forkliftCount * equipBackupFactor);
+            }
 
             const palletJackWorkload = emptyInbound + emptyOutbound + repackVolume * 0.4;
             const palletJackDailyCapacity = palletJackEfficiency * equipWorkHours * (palletJackUtil / 100);
-            let palletJackCount = Math.ceil(palletJackWorkload / palletJackDailyCapacity);
-            palletJackCount = Math.max(1, palletJackCount);
-            palletJackCount = Math.ceil(palletJackCount * equipBackupFactor);
+            // 仅当有地牛作业量时才需要地牛
+            let palletJackCount = 0;
+            if (palletJackWorkload > 0 && palletJackDailyCapacity > 0) {
+                palletJackCount = Math.max(1, Math.ceil(palletJackWorkload / palletJackDailyCapacity));
+                palletJackCount = Math.ceil(palletJackCount * equipBackupFactor);
+            }
 
             const totalHandlingVolume = fullInbound + fullOutbound + emptyInbound + emptyOutbound + repackVolume;
             const dailyWorkload = Math.round(totalHandlingVolume);
@@ -1305,49 +1317,60 @@
             // ============================================================
             const singleShiftEffectiveHours = shiftHours * (staffUtilRate / 100);
 
-            // 铲车工
-            const singleForkliftOperator = Math.max(1, forkliftCount);
+            // 铲车工：仅当需要铲车时才配置铲车工
+            let singleForkliftOperator = 0;
+            if (forkliftCount > 0) {
+                singleForkliftOperator = forkliftCount;
+            }
             const forkliftOperatorCount = singleForkliftOperator * shiftCount;
 
-            // 收货员
+            // 收货员：仅当收货流量 > 0 时才配置
             let singleReceiver = 0;
             if (receiveFlow > 0 && adjReceivingEff > 0) {
-                singleReceiver = Math.ceil(receiveFlow / (adjReceivingEff * singleShiftEffectiveHours));
+                singleReceiver = Math.max(1, Math.ceil(receiveFlow / (adjReceivingEff * singleShiftEffectiveHours)));
             }
-            singleReceiver = Math.max(1, singleReceiver);
             const receiverCount = singleReceiver * shiftCount;
 
-            // 发货员
+            // 发货员：仅当发货流量 > 0 时才配置
             let singleShipper = 0;
             if (shipFlow > 0 && adjShippingEff > 0) {
-                singleShipper = Math.ceil(shipFlow / (adjShippingEff * singleShiftEffectiveHours));
+                singleShipper = Math.max(1, Math.ceil(shipFlow / (adjShippingEff * singleShiftEffectiveHours)));
             }
-            singleShipper = Math.max(1, singleShipper);
             const shipperCount = singleShipper * shiftCount;
 
-            // 翻包员
+            // 翻包员：仅当翻包量 > 0 时才配置
             let singleRepackStaff = 0;
             if (repackVolume > 0 && adjRepackEff > 0) {
-                singleRepackStaff = Math.ceil(repackVolume / (adjRepackEff * singleShiftEffectiveHours));
+                singleRepackStaff = Math.max(1, Math.ceil(repackVolume / (adjRepackEff * singleShiftEffectiveHours)));
             }
-            singleRepackStaff = Math.max(1, singleRepackStaff);
             const repackStaffCount = singleRepackStaff * shiftCount;
 
-            // 数据员
-            let singleDataClerk = Math.max(1, Math.ceil(totalFlow / dataClerkBase));
-            singleDataClerk = Math.min(5, singleDataClerk);
+            // 数据员：仅当总流量 > 0 时才配置
+            let singleDataClerk = 0;
+            if (totalFlow > 0) {
+                singleDataClerk = Math.max(1, Math.ceil(totalFlow / dataClerkBase));
+                singleDataClerk = Math.min(5, singleDataClerk);
+            }
             const dataClerkCount = singleDataClerk * shiftCount;
 
             // 操作人员总数
             const opsTotal = forkliftOperatorCount + receiverCount + shipperCount + repackStaffCount + dataClerkCount;
 
-            // 管理人员
-            const singleSupervisor = Math.max(1, Math.ceil(opsTotal / mgmtRatio));
+            // 管理人员：仅当有操作人员时才配置
+            let singleSupervisor = 0;
+            if (opsTotal > 0) {
+                singleSupervisor = Math.max(1, Math.ceil(opsTotal / mgmtRatio));
+            }
             let supervisorCount = singleSupervisor;
             if (isDoubleShift) {
                 supervisorCount = singleSupervisor * 2;
             }
-            const managerCount = 1;
+
+            // 经理：仅当有操作人员时才配置
+            let managerCount = 0;
+            if (opsTotal > 0) {
+                managerCount = 1;
+            }
 
             const totalStaff = opsTotal + supervisorCount + managerCount;
 
@@ -1363,7 +1386,7 @@
             // 按比例分配道口位置：先排收货道口，再排发货道口
             const totalDocksForPos = totalDocks;
             const usableWidth = width - 1.0;
-            const dockSpacing = usableWidth / (totalDocksForPos + 1);
+            const dockSpacing = totalDocksForPos > 0 ? usableWidth / (totalDocksForPos + 1) : 0;
 
             for (let i = 0; i < totalDocksForPos; i++) {
                 const pos = (i + 1) * dockSpacing - width / 2 + 0.5;
@@ -1752,16 +1775,16 @@
             document.getElementById('totalDim').textContent = `${result.length} × ${result.width} m`;
 
             document.getElementById('fullStorageArea').innerHTML = `${result.fullStorageArea} <span class="unit">m²</span>`;
-            document.getElementById('fullStoragePct').textContent = `占比 ${Math.round(result.fullStorageArea/total*100)}%`;
+            document.getElementById('fullStoragePct').textContent = total > 0 ? `占比 ${Math.round(result.fullStorageArea/total*100)}%` : '-';
 
             document.getElementById('emptyStorageArea').innerHTML = `${result.emptyStorageArea} <span class="unit">m²</span>`;
-            document.getElementById('emptyStoragePct').textContent = `占比 ${Math.round(result.emptyStorageArea/total*100)}%`;
+            document.getElementById('emptyStoragePct').textContent = total > 0 ? `占比 ${Math.round(result.emptyStorageArea/total*100)}%` : '-';
 
             document.getElementById('workArea').innerHTML = `${result.workArea} <span class="unit">m²</span>`;
-            document.getElementById('workPct').textContent = `占比 ${Math.round(result.workArea/total*100)}%`;
+            document.getElementById('workPct').textContent = total > 0 ? `占比 ${Math.round(result.workArea/total*100)}%` : '-';
 
             document.getElementById('aisleArea').innerHTML = `${result.aisleArea} <span class="unit">m²</span>`;
-            document.getElementById('aislePct').textContent = `占比 ${Math.round(result.aisleArea/total*100)}%`;
+            document.getElementById('aislePct').textContent = total > 0 ? `占比 ${Math.round(result.aisleArea/total*100)}%` : '-';
 
             document.getElementById('dockCount').textContent = result.totalDocks;
             document.getElementById('dockDetail').textContent = `${result.receiveDocks}进/${result.shipDocks}出`;
@@ -1780,7 +1803,7 @@
             let detailHtml =
                 `<div style="grid-column:1/-1;font-size:8px;color:#7a8eaa;font-weight:600;padding-bottom:1px;">📋 各功能区面积明细</div>`;
             result.funcDetails.forEach(d => {
-                const pct = Math.round(d.area / total * 100);
+                const pct = total > 0 ? Math.round(d.area / total * 100) : 0;
                 detailHtml += `
                     <div class="area-item">
                         <span class="name"><span class="dot" style="background:${d.color};"></span>${d.label}</span>
@@ -2770,9 +2793,10 @@
             }
         });
 
-        console.log('🏗️ 仓库规划工具 (道口收/发分离) v2.0 加载完成');
+        console.log('🏗️ 仓库规划工具 (道口收/发分离) v2.1 加载完成');
         console.log('📐 功能区配置:', Object.keys(FUNC_CONFIG).length, '个');
         console.log('🔄 支持单班/双班切换，道口收货/发货独立计算');
+        console.log('✅ 已修复: 作业量为0时，对应设备/人员/道口均返回0');
         console.log('💡 提示: 修改参数后点击「计算 & 生成3D」查看结果');
     </script>
 </body>
