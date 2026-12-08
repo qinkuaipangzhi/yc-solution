@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=yes">
-    <title>K-Means聚类规划 - 以卸货点为核心的线路组合</title>
+    <title>K-Means聚类规划 - 配送 / 集货双模式</title>
     <script src="https://cdn.sheetjs.com/xlsx-0.20.2/package/dist/xlsx.full.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/echarts@5/dist/echarts.min.js"></script>
     <style>
@@ -130,10 +130,10 @@
 
 <div class="container">
     <div class="header">
-        <h1>📦 K-Means 聚类规划 · 卸货点为核心</h1>
-        <p>基于<strong>卸货点经纬度</strong>聚类站点，相同卸货点的OD任务自动聚合为同一线路；强制总货量不超过车辆容量</p>
+        <h1>📦 K-Means 聚类规划 · 配送 / 集货双模式</h1>
+        <p>配送模式：按<strong>卸货点经纬度</strong>聚类，相同卸货点的OD任务聚合为同一线路｜集货模式：按<strong>提货点经纬度</strong>聚类，每个CC独立分组生成取货线路；两种模式均受车辆容积与站点数上限约束</p>
         <div class="badge-group">
-            <span class="badge highlight">🏁 卸货点为核心聚类</span>
+            <span class="badge highlight">🏁 卸货点/提货点双主体</span>
             <span class="badge">📁 提货点+卸货点OD数据</span>
             <span class="badge">📐 严格容量约束</span>
             <span class="badge">📍 孤立站点单独成线</span>
@@ -197,11 +197,16 @@
         </div>
 
         <div class="param-row">
+            <label>聚类主体：</label><select id="clusterSubject" style="padding:4px 8px;border-radius:6px;border:1px solid #cbdde9;background:#fff;font-size:0.78rem;">
+                <option value="pickup" selected>提货点（集货线路）</option>
+                <option value="delivery">卸货点（配送线路）</option>
+            </select>
             <label>最大迭代：</label><input type="number" id="maxIterations" value="200">
-            <label>阈值：</label><input type="number" id="convergenceThreshold" value="0.001" step="0.0001">
+            <label>收敛阈值(km)：</label><input type="number" id="convergenceThreshold" value="0.001" step="0.0001">
+            <label>站点数上限：</label><input type="number" id="maxSitesPerRoute" value="8" min="0" step="1" style="width:56px;" title="每条线路最多包含几个卸货点，填 0 表示不限">
             <label>孤立阈值：</label><input type="number" id="isolationThreshold" value="5" step="0.5" style="width:60px;">
             <span class="param-hint">m³（单城市单卸货点且货量小于此值→单独成线）</span>
-            <span class="param-hint" style="color:#2a7f6e;font-weight:600;">🎯 聚类主体：卸货点</span>
+            <span class="param-hint" style="color:#2a7f6e;font-weight:600;">🎯 卸货点=配送线路 / 提货点=集货线路</span>
             <button class="btn btn-success" id="runClusterBtn" disabled>🧠 运行聚类优化</button>
             <button class="btn btn-outline" id="clearResultBtn">🗑️ 清空结果</button>
         </div>
@@ -221,6 +226,7 @@
             <div class="status-legend">
                 <span class="legend-item"><span class="legend-dot dot-valid"></span>✅ 容量合格</span>
                 <span class="legend-item"><span class="legend-dot dot-invalid"></span>❌ 超载：需要拆分或更换车型</span>
+                <span class="legend-item"><span class="legend-dot dot-invalid"></span>❌ 站点超限：单线路卸货点超过上限</span>
                 <span class="legend-item"><span class="legend-dot dot-isolation"></span>📍 孤立线路：单城市单卸货点货量小</span>
             </div>
         </div>
@@ -291,6 +297,8 @@
     let vehicleData = [];
     let clusterResults = [];
     let siteFileLoaded = false, vehicleFileLoaded = false;
+    let currentMaxSites = 0;     // 每条线路站点数上限（0 = 不限），图表参考线用
+    let currentSubject = 'delivery';   // 当前聚类主体：delivery=卸货点, pickup=提货点
     
     // 图表实例
     let chartUtilizationInstance = null, chartMatchInstance = null, chartSitesInstance = null, chartIsolationInstance = null;
@@ -307,6 +315,15 @@
     const saveClusterSnapshotBtn = document.getElementById('saveClusterSnapshotBtn');
     const deleteClusterSnapshotBtn = document.getElementById('deleteClusterSnapshotBtn');
     const odStats = document.getElementById('odStats');
+
+    // 线路状态文案：超载时给出所需车次，便于直接判断要不要拆单
+    function routeStatusText(c) {
+        if (!c.isValid) {
+            const cars = (c.capacity && c.capacity > 0) ? Math.ceil(c.totalVolume / c.capacity) : 0;
+            return cars > 1 ? `超载(需${cars}车)` : '超载';
+        }
+        return c.overSites ? '站点超限' : '容量合格';
+    }
 
     function addLog(msg, isError = false) {
         const time = new Date().toLocaleTimeString();
@@ -423,7 +440,8 @@
             const deliveryKey = `DEL_${row.deliveryName}_${row.deliveryLng}_${row.deliveryLat}`;
             if (!siteMap.has(deliveryKey)) {
                 siteMap.set(deliveryKey, {
-                    code: deliveryKey,
+                    key: deliveryKey,          // 内部唯一主键，用于OD匹配
+                    code: '',                  // 展示/导出用站点代码，下面统一编号
                     name: row.deliveryName,
                     province: row.deliveryProvince,
                     city: row.deliveryCity,
@@ -452,7 +470,8 @@
             const pickupKey = row.code || `PICK_${row.pickupLng}_${row.pickupLat}`;
             if (!siteMap.has(pickupKey)) {
                 siteMap.set(pickupKey, {
-                    code: pickupKey,
+                    key: pickupKey,            // 内部唯一主键
+                    code: row.code || row.pickupName || pickupKey,   // 真实站点代码
                     name: row.pickupName,
                     province: row.pickupProvince,
                     city: row.pickupCity,
@@ -471,6 +490,15 @@
         });
 
         aggregatedSites = Array.from(siteMap.values());
+
+        // 卸货点在源数据里没有站点代码，按出现顺序统一编号（D001/D002…），不把经纬度拼进代码
+        let dSeq = 0;
+        aggregatedSites.forEach(s => {
+            if (s.role === 'delivery' && !s.code) {
+                dSeq++;
+                s.code = 'D' + String(dSeq).padStart(3, '0');
+            }
+        });
 
         // 更新统计显示
         const uniquePickups = new Set(rawODData.map(r => r.code)).size;
@@ -649,6 +677,31 @@
         const sum = sites.reduce((acc, s) => ({lng: acc.lng+s.lng, lat: acc.lat+s.lat}), {lng:0, lat:0});
         return {lng: sum.lng/sites.length, lat: sum.lat/sites.length};
     }
+    /**
+     * 确定性 k-means++ 初始化（最远点法）
+     * 第 1 个种子取货量最大的卸货点，之后每次取“离已有种子最远”的卸货点。
+     * 相比原来的 slice(0, k)（= OD 表里出现的前 k 个点），结果不再随 Excel 行序漂移。
+     */
+    function initCenters(sites, k) {
+        if (!sites.length || k <= 0) return [];
+        const sorted = [...sites].sort((a, b) => b.volume - a.volume);
+        const centers = [{ lng: sorted[0].lng, lat: sorted[0].lat }];
+        while (centers.length < k) {
+            let bestSite = null, bestDist = -1;
+            for (const s of sites) {
+                let minD = Infinity;
+                for (const c of centers) {
+                    const d = haversineDistance(s.lat, s.lng, c.lat, c.lng);
+                    if (d < minD) minD = d;
+                    if (minD === 0) break;
+                }
+                if (minD > bestDist) { bestDist = minD; bestSite = s; }
+            }
+            if (!bestSite || bestDist <= 0) break;
+            centers.push({ lng: bestSite.lng, lat: bestSite.lat });
+        }
+        return centers;
+    }
     function getMatchingVehicle(volume, vehicles) {
         let best = null;
         for (let v of vehicles) {
@@ -671,8 +724,9 @@
         return {isolated, normal};
     }
 
-    function splitOverCapacityCluster(cluster, vehicles) {
+    function splitOverCapacityCluster(cluster, vehicles, maxSites) {
         const maxCap = Math.max(...vehicles.map(v => v.capacity));
+        const siteLimit = (maxSites && maxSites > 0) ? maxSites : Infinity;   // 站点数上限，Infinity = 不限
         const sortedSites = [...cluster.sites].sort((a, b) => b.volume - a.volume);
         const result = [];
         let currentCluster = { sites: [], totalVolume: 0, vehicle: null, capacity: 0, utilization: 0, isValid: false, isIsolated: false };
@@ -692,7 +746,7 @@
                 result.push({ sites: [site], totalVolume: site.volume, vehicle: v, capacity: v.capacity, utilization: (site.volume / v.capacity) * 100, isValid: site.volume <= v.capacity, isIsolated: false });
                 continue;
             }
-            if (currentVolume + site.volume <= maxCap) {
+            if (currentVolume + site.volume <= maxCap && currentCluster.sites.length < siteLimit) {
                 currentCluster.sites.push(site);
                 currentVolume += site.volume;
             } else {
@@ -713,6 +767,181 @@
         return result;
     }
 
+    // ============================================================
+    //  集货模式（提货点聚类）：供应商 → CC
+    // ============================================================
+
+    /**
+     * 构建集货单元：每个「提货点 × 卸货点(CC)」组合算一个单元。
+     * 一个供应商同时供货两个 CC 时，会拆成两个单元，各自带自己的货量。
+     */
+    function buildCollectionUnits() {
+        const map = new Map();
+        rawODData.forEach(r => {
+            if (!r.pickupName && !r.pickupLng && !r.pickupLat) return;
+            if (!r.deliveryName && !r.deliveryLng && !r.deliveryLat) return;
+            const pk = `PICK_${r.pickupName}_${r.pickupLng}_${r.pickupLat}`;
+            const dk = `DEL_${r.deliveryName}_${r.deliveryLng}_${r.deliveryLat}`;
+            const key = pk + '@@' + dk;
+            if (!map.has(key)) {
+                map.set(key, {
+                    key: key,                                        // 内部唯一主键（提货点×卸货点）
+                    code: r.code || r.pickupName || pk,               // 展示用真实站点代码
+                    name: r.pickupName,
+                    province: r.pickupProvince,
+                    city: r.pickupCity,
+                    addr: r.pickupAddr,
+                    lng: r.pickupLng,
+                    lat: r.pickupLat,
+                    volume: 0,
+                    role: 'pickup',
+                    ccKey: dk,
+                    ccName: r.deliveryName,
+                    ccLng: r.deliveryLng,
+                    ccLat: r.deliveryLat,
+                    relatedPickups: []
+                });
+            }
+            map.get(key).volume += r.volume;
+        });
+        return Array.from(map.values());
+    }
+
+    /**
+     * 单个 CC 下的集货线路：提货点 k-means 聚类 → 按车容 + 站点上限装箱
+     */
+    function clusterCollectionGroup(units, maxIter, threshold, maxSites) {
+        const maxCap = Math.max(...vehicleData.map(v => v.capacity));
+        const totalVol = units.reduce((s, u) => s + u.volume, 0);
+        let k = Math.min(Math.max(1, Math.ceil(totalVol / maxCap)), units.length);
+        if (maxSites > 0) {
+            k = Math.min(Math.max(k, Math.ceil(units.length / maxSites)), units.length);
+        }
+
+        const centers = initCenters(units, k);
+        let clusters = centers.map((c, idx) => ({ clusterId: idx + 1, sites: [], totalVolume: 0, vehicle: null, capacity: 0, utilization: 0, isValid: true, isIsolated: false, lng: c.lng, lat: c.lat }));
+
+        for (let iter = 0; iter < maxIter; iter++) {
+            clusters.forEach(c => c.sites = []);
+            units.forEach(u => {
+                let minDist = Infinity, minIdx = 0;
+                centers.forEach((c, idx) => {
+                    const d = haversineDistance(u.lat, u.lng, c.lat, c.lng);
+                    if (d < minDist) { minDist = d; minIdx = idx; }
+                });
+                clusters[minIdx].sites.push(u);
+            });
+
+            // 空簇修复
+            clusters.forEach((c, idx) => {
+                if (c.sites.length > 0) return;
+                let farSite = null, farDist = -1, fromIdx = -1;
+                clusters.forEach((other, oIdx) => {
+                    if (other.sites.length <= 1) return;
+                    other.sites.forEach(s => {
+                        const d = haversineDistance(s.lat, s.lng, centers[oIdx].lat, centers[oIdx].lng);
+                        if (d > farDist) { farDist = d; farSite = s; fromIdx = oIdx; }
+                    });
+                });
+                if (farSite && fromIdx >= 0) {
+                    clusters[fromIdx].sites = clusters[fromIdx].sites.filter(s => s !== farSite);
+                    c.sites.push(farSite);
+                    centers[idx].lat = farSite.lat;
+                    centers[idx].lng = farSite.lng;
+                }
+            });
+
+            let maxMove = 0, moved = false;
+            clusters.forEach((c, idx) => {
+                if (!c.sites.length) return;
+                const nc = getClusterCenter(c.sites);
+                const mv = haversineDistance(c.lat, c.lng, nc.lat, nc.lng);
+                if (mv > maxMove) maxMove = mv;
+                if (mv > threshold) moved = true;
+                c.lat = nc.lat; c.lng = nc.lng;
+                centers[idx].lat = nc.lat; centers[idx].lng = nc.lng;
+            });
+            if (!moved) break;
+        }
+
+        const routes = [];
+        clusters.forEach(c => {
+            if (!c.sites.length) return;
+            c.totalVolume = c.sites.reduce((s, x) => s + x.volume, 0);
+            const v = getMatchingVehicle(c.totalVolume, vehicleData);
+            c.vehicle = v; c.capacity = v ? v.capacity : 0;
+            c.utilization = v ? (c.totalVolume / v.capacity) * 100 : 0;
+            c.isValid = v ? c.totalVolume <= v.capacity : false;
+            const overSites = maxSites > 0 && c.sites.length > maxSites;
+            if (c.isValid && !overSites) {
+                routes.push(c);
+            } else {
+                routes.push(...splitOverCapacityCluster(c, vehicleData, maxSites));
+            }
+        });
+        return routes;
+    }
+
+    function runCollectionClustering(maxIter, threshold, maxSites) {
+        const units = buildCollectionUnits();
+        if (!units.length) {
+            addLog('没有可用的提货点数据，无法生成集货线路', true);
+            return;
+        }
+
+        const groups = new Map();
+        units.forEach(u => {
+            if (!groups.has(u.ccKey)) groups.set(u.ccKey, []);
+            groups.get(u.ccKey).push(u);
+        });
+
+        addLog(`🚛 集货模式：${groups.size} 个卸货点(CC) / ${units.length} 个提货点单元`, false);
+        addLog(`   按每个 CC 独立成组，组内对提货点聚类再按车容装箱`, false);
+
+        let allRoutes = [];
+        groups.forEach((groupUnits, ccKey) => {
+            const ccName = groupUnits[0].ccName;
+            const vol = groupUnits.reduce((s, u) => s + u.volume, 0);
+            const routes = clusterCollectionGroup(groupUnits, maxIter, threshold, maxSites);
+            routes.forEach(r => {
+                r.routeKind = 'pickup';
+                r.ccKey = ccKey;
+                r.ccName = ccName;
+                r.isIsolated = false;
+                r.sites.forEach(s => { s.ccKey = ccKey; });
+            });
+            addLog(`   ${ccName}: ${groupUnits.length} 个提货点 / ${vol.toFixed(0)}m³ → ${routes.length} 条集货线路`, false);
+            allRoutes.push(...routes);
+        });
+
+        allRoutes.forEach((c, idx) => {
+            c.clusterId = idx + 1;
+            c.overSites = maxSites > 0 && c.sites.length > maxSites;
+        });
+
+        // OD 任务归属：按「提货点 × 卸货点」双键匹配
+        allRoutes.forEach(cluster => {
+            const unitSet = new Set(cluster.sites.map(s => s.key || s.code));
+            cluster.odTasks = rawODData.filter(task => {
+                const pk = `PICK_${task.pickupName}_${task.pickupLng}_${task.pickupLat}`;
+                const dk = `DEL_${task.deliveryName}_${task.deliveryLng}_${task.deliveryLat}`;
+                return unitSet.has(pk + '@@' + dk);
+            });
+        });
+
+        const badRoutes = allRoutes.filter(c => !c.isValid).length;
+        if (badRoutes > 0) {
+            addLog(`⚠️ 有 ${badRoutes} 条线路仍超载：单个提货点货量大于最大车型容积，需拆单或多车配送`, true);
+        }
+
+        clusterResults = allRoutes;
+        renderResults();
+        renderCharts();
+        saveClusterSnapshotBtn.disabled = false;
+        addLog(`✅ 集货线路规划完成：共 ${allRoutes.length} 条线路`, false);
+        showToast('✅ 集货线路规划完成');
+    }
+
     function runClustering() {
         if (aggregatedSites.length === 0 || vehicleData.length === 0) {
             addLog('数据不足，无法运行聚类', true);
@@ -721,8 +950,20 @@
         const maxIter = parseInt(document.getElementById('maxIterations').value) || 200;
         const threshold = parseFloat(document.getElementById('convergenceThreshold').value) || 0.001;
         const isoTh = parseFloat(document.getElementById('isolationThreshold').value) || 5;
+        const maxSitesRaw = parseInt(document.getElementById('maxSitesPerRoute').value);
+        const maxSites = (isNaN(maxSitesRaw) || maxSitesRaw < 0) ? 0 : maxSitesRaw;   // 0 = 不限
+        currentMaxSites = maxSites;
+        const subjectEl = document.getElementById('clusterSubject');
+        const subject = subjectEl ? subjectEl.value : 'delivery';
+        currentSubject = subject;
 
-        // ★★★ 核心：聚类主体固定为卸货点 ★★★
+        // 集货模式：以提货点为聚类主体，按 CC 分组生成取货线路
+        if (subject === 'pickup') {
+            runCollectionClustering(maxIter, threshold, maxSites);
+            return;
+        }
+
+        // 配送模式：聚类主体为卸货点
         let sitesToCluster = aggregatedSites.filter(s => s.role === 'delivery');
 
         if (sitesToCluster.length === 0) {
@@ -730,8 +971,12 @@
             return;
         }
 
+        const pickupCount = aggregatedSites.filter(s => s.role === 'pickup').length;
         addLog(`🧠 开始聚类优化（以卸货点为核心, 最大迭代 ${maxIter}）...`, false);
-        addLog(`   卸货点数量: ${sitesToCluster.length}`, false);
+        addLog(`   卸货点数量: ${sitesToCluster.length} | 提货点数量: ${pickupCount}`, false);
+        if (sitesToCluster.length <= 5 && pickupCount >= sitesToCluster.length * 5) {
+            addLog(`💡 卸货点只有 ${sitesToCluster.length} 个，线路数上限即为卸货点数；若想按供应商集货成线，请把「聚类主体」切换为「提货点（集货线路）」`, false);
+        }
 
         const clusterSites = sitesToCluster.filter(s => s.volume > 0);
 
@@ -743,11 +988,22 @@
         const maxCap = Math.max(...vehicleData.map(v => v.capacity));
         const totalVol = clusterSites.reduce((sum, s) => sum + s.volume, 0);
         let k = Math.min(Math.max(1, Math.ceil(totalVol / maxCap)), clusterSites.length);
+        // 站点数上限会抬高线路数下限：k 条线路必须装得下总点数
+        if (maxSites > 0) {
+            k = Math.min(Math.max(k, Math.ceil(clusterSites.length / maxSites)), clusterSites.length);
+        }
 
-        const centers = clusterSites.slice(0, k).map(s => ({lng: s.lng, lat: s.lat}));
-        let clusters = centers.map((c, idx) => ({clusterId: idx+1, sites: [], totalVolume: 0, vehicle: null, capacity: 0, utilization: 0, isValid: true, isIsolated:false}));
-        
+        // 确定性 k-means++ 初始化（最远点法），替代原来依赖行序的 slice(0, k)
+        const centers = initCenters(clusterSites, k);
+        let clusters = centers.map((c, idx) => ({clusterId: idx+1, sites: [], totalVolume: 0, vehicle: null, capacity: 0, utilization: 0, isValid: true, isIsolated:false, lng: c.lng, lat: c.lat}));
+        addLog(`   初始线路数 k=${k}（最大车型 ${maxCap.toFixed(1)}m³ / 站点数上限 ${maxSites > 0 ? maxSites : '不限'}）`, false);
+
+        // ---- 迭代：分配 → 空簇修复 → 更新中心 → 收敛判定 ----
+        let iterUsed = 0, lastMaxMove = 0;
         for (let iter = 0; iter < maxIter; iter++) {
+            iterUsed = iter + 1;
+
+            // ① 分配：每个卸货点归给最近的聚类中心
             clusters.forEach(c => c.sites = []);
             clusterSites.forEach(s => {
                 let minDist = Infinity, minIdx = 0;
@@ -757,16 +1013,43 @@
                 });
                 clusters[minIdx].sites.push(s);
             });
-            let moved = false;
-            clusters.forEach(c => {
-                if (c.sites.length) {
-                    const nc = getClusterCenter(c.sites);
-                    if (haversineDistance(c.lat||0, c.lng||0, nc.lat, nc.lng) > threshold) moved = true;
-                    c.lng = nc.lng; c.lat = nc.lat;
+
+            // ② 空簇修复：把离自己中心最远的点挪进空簇，避免空线路把 k 吃掉
+            clusters.forEach((c, idx) => {
+                if (c.sites.length > 0) return;
+                let farSite = null, farDist = -1, fromIdx = -1;
+                clusters.forEach((other, oIdx) => {
+                    if (other.sites.length <= 1) return;
+                    other.sites.forEach(s => {
+                        const d = haversineDistance(s.lat, s.lng, centers[oIdx].lat, centers[oIdx].lng);
+                        if (d > farDist) { farDist = d; farSite = s; fromIdx = oIdx; }
+                    });
+                });
+                if (farSite && fromIdx >= 0) {
+                    clusters[fromIdx].sites = clusters[fromIdx].sites.filter(s => s !== farSite);
+                    c.sites.push(farSite);
+                    centers[idx].lat = farSite.lat;
+                    centers[idx].lng = farSite.lng;
                 }
             });
-            if (!moved) break;
+
+            // ③ 更新中心：★ 必须同时写回 centers，否则下一轮分配仍在用初始种子
+            let maxMove = 0;
+            clusters.forEach((c, idx) => {
+                if (!c.sites.length) return;
+                const nc = getClusterCenter(c.sites);
+                const move = haversineDistance(c.lat, c.lng, nc.lat, nc.lng);
+                if (move > maxMove) maxMove = move;
+                c.lat = nc.lat; c.lng = nc.lng;
+                centers[idx].lat = nc.lat;
+                centers[idx].lng = nc.lng;
+            });
+
+            // ④ 收敛判定：本轮所有中心位移都不超过阈值（km）即收敛
+            lastMaxMove = maxMove;
+            if (maxMove <= threshold) break;
         }
+        addLog(`🔁 实际迭代 ${iterUsed} 次，末轮中心最大位移 ${lastMaxMove.toFixed(4)} km`, false);
 
         clusters.forEach(c => {
             c.totalVolume = c.sites.reduce((sum, s) => sum + s.volume, 0);
@@ -780,18 +1063,41 @@
             }
         });
 
+        const { isolated } = detectIsolatedSites(clusterSites, isoTh);
+        const isolatedCodes = new Set(isolated.map(s => s.code));
+
         let finalClusters = [];
         clusters.forEach(c => {
             if (c.sites.length === 0) return;
-            if (c.isValid) {
+            const overSites = maxSites > 0 && c.sites.length > maxSites;
+            if (c.isValid && !overSites) {
                 finalClusters.push(c);
             } else {
-                const split = splitOverCapacityCluster(c, vehicleData);
-                finalClusters.push(...split);
+                finalClusters.push(...splitOverCapacityCluster(c, vehicleData, maxSites));
             }
         });
 
-        const { isolated } = detectIsolatedSites(clusterSites, isoTh);
+        // 孤立站点需从原聚合线路中摘除，否则同一卸货点会同时挂在两条线路上（货量、OD任务重复计）
+        if (isolatedCodes.size > 0) {
+            finalClusters = finalClusters.reduce((acc, c) => {
+                const kept = c.sites.filter(s => !isolatedCodes.has(s.code));
+                if (kept.length === c.sites.length) { acc.push(c); return acc; }
+                if (kept.length === 0) return acc;
+                const vol = kept.reduce((sum, s) => sum + s.volume, 0);
+                const v = getMatchingVehicle(vol, vehicleData);
+                acc.push({
+                    ...c,
+                    sites: kept,
+                    totalVolume: vol,
+                    vehicle: v,
+                    capacity: v ? v.capacity : 0,
+                    utilization: v ? (vol / v.capacity) * 100 : 0,
+                    isValid: v ? vol <= v.capacity : false
+                });
+                return acc;
+            }, []);
+        }
+
         const isolatedClusters = isolated.map(site => {
             const v = getMatchingVehicle(site.volume, vehicleData);
             return {
@@ -807,11 +1113,14 @@
         });
 
         finalClusters.push(...isolatedClusters);
-        finalClusters.forEach((c, idx) => c.clusterId = idx + 1);
+        finalClusters.forEach((c, idx) => {
+            c.clusterId = idx + 1;
+            c.overSites = maxSites > 0 && c.sites.length > maxSites;
+        });
         
         // ★★★ 核心：OD任务归属判定 —— 仅按卸货点匹配 ★★★
         finalClusters.forEach(cluster => {
-            const deliveryCodeSet = new Set(cluster.sites.map(s => s.code));
+            const deliveryCodeSet = new Set(cluster.sites.map(s => s.key || s.code));
             cluster.odTasks = rawODData.filter(task => {
                 const deliveryKey = `DEL_${task.deliveryName}_${task.deliveryLng}_${task.deliveryLat}`;
                 return deliveryCodeSet.has(deliveryKey);
@@ -830,10 +1139,11 @@
     function renderResults() {
         let html = '', totalSitesCount = 0, totalVol = 0, validClusters = 0, invalidClusters = 0, isoCount = 0;
         clusterResults.forEach((c) => {
-            const statusText = c.isValid ? '容量合格' : '超载';
-            const classStatus = c.isValid ? 'within-capacity' : 'over-capacity';
-            const typeText = c.isIsolated ? '孤立线路' : '聚合线路';
-            if (c.isValid) validClusters++; else invalidClusters++;
+            const statusText = routeStatusText(c);
+            const classStatus = (!c.isValid || c.overSites) ? 'over-capacity' : 'within-capacity';
+            const isCollect = c.routeKind === 'pickup';
+            const typeText = isCollect ? `集货·${c.ccName || ''}` : (c.isIsolated ? '孤立线路' : '聚合线路');
+            if (c.isValid && !c.overSites) validClusters++; else invalidClusters++;
             if (c.isIsolated) isoCount++;
             const vehicleCode = c.vehicle ? c.vehicle.code : '无';
             // 统计本线路关联的提货点数量
@@ -842,9 +1152,9 @@
                 relatedPickups.add(t.code || `PICK_${t.pickupLng}_${t.pickupLat}`);
             });
             
-            html += `<tr class="cluster-header ${c.isIsolated?'isolation-row':''}"><td colspan="15" style="font-weight:700;">${typeText} Route${c.clusterId} | 车型: ${vehicleCode} | 卸货点: ${c.sites.length} | 关联提货点: ${relatedPickups.size} | 总货量: ${c.totalVolume.toFixed(1)} | 容量利用率: ${c.utilization.toFixed(1)}% | <span class="${classStatus}">${statusText}</span></td></tr>`;
+            html += `<tr class="cluster-header ${c.isIsolated?'isolation-row':''}"><td colspan="15" style="font-weight:700;">${typeText} Route${c.clusterId} | 车型: ${vehicleCode} | ${isCollect ? '提货点' : '卸货点'}: ${c.sites.length} | ${isCollect ? 'OD任务' : '关联提货点'}: ${isCollect ? (c.odTasks || []).length : relatedPickups.size} | 总货量: ${c.totalVolume.toFixed(1)} | 容量利用率: ${c.utilization.toFixed(1)}% | <span class="${classStatus}">${statusText}</span></td></tr>`;
             c.sites.forEach(site => {
-                const roleText = '🏁 卸货点（聚类主体）';
+                const roleText = isCollect ? '🏭 提货点（集货主体）' : '🏁 卸货点（聚类主体）';
                 html += `<tr class="${c.isIsolated?'isolation-row':''}">
                     <td>Route${c.clusterId}</td>
                     <td>${vehicleCode}</td>
@@ -876,11 +1186,11 @@
         
         document.getElementById('resultSummary').classList.add('show');
         let statsHtml = `
-            <span class="stat-item"><span class="label">🏁 卸货点</span><span class="value">${totalSitesCount}</span></span>
+            <span class="stat-item"><span class="label">${currentSubject === 'pickup' ? '🏭 提货点' : '🏁 卸货点'}</span><span class="value">${totalSitesCount}</span></span>
             <span class="stat-item"><span class="label">📦 线路数</span><span class="value">${clusterResults.length}</span></span>
             <span class="stat-item"><span class="label">📐 总货量</span><span class="value">${totalVol.toFixed(1)}m³</span></span>
             <span class="stat-item"><span class="label">✅ 合格</span><span class="value" style="color:#2a7f6e;">${validClusters}</span></span>
-            <span class="stat-item"><span class="label">❌ 超载</span><span class="value" style="color:#b13b3b;">${invalidClusters}</span></span>
+            <span class="stat-item"><span class="label">❌ 超载/超限</span><span class="value" style="color:#b13b3b;">${invalidClusters}</span></span>
             <span class="stat-item"><span class="label">📍 孤立</span><span class="value" style="color:#f0a030;">${isoCount}</span></span>
         `;
         document.getElementById('summaryStats').innerHTML = statsHtml;
@@ -953,7 +1263,7 @@
             grid: { left: '8%', right: '5%', bottom: '15%', top: '8%' },
             xAxis: { type: 'category', data: clusterList.map(d => `R${d.id}`), axisLabel: { rotate: 30, fontSize: 10 } },
             yAxis: { type: 'value', name: '卸货点数', min: 0, splitLine: { lineStyle: { type: 'dashed', color: '#e0e8f0' } } },
-            series: [{ type: 'bar', data: clusterList.map(d => ({ value: d.siteCount, itemStyle: { color: d.isIsolated ? '#f0ad4e' : d.siteCount > 10 ? '#d9534f' : '#5cb85c' } })), barWidth: '50%', markLine: { silent: true, data: [{ yAxis: avgSites }], lineStyle: { color: '#d9534f', type: 'dashed', width: 2 }, label: { formatter: `平均 ${avgSites.toFixed(1)}`, color: '#d9534f', fontSize: 10 } }, label: { show: true, position: 'top', formatter: function(p) { return p.value; }, fontSize: 9, color: '#4a6a8a' } }]
+            series: [{ type: 'bar', data: clusterList.map(d => ({ value: d.siteCount, itemStyle: { color: d.isIsolated ? '#f0ad4e' : (currentMaxSites > 0 && d.siteCount > currentMaxSites) ? '#d9534f' : '#5cb85c' } })), barWidth: '50%', markLine: { silent: true, data: [ ...(currentMaxSites > 0 ? [{ yAxis: currentMaxSites, lineStyle: { color: '#b13b3b', type: 'solid', width: 2 }, label: { formatter: `上限 ${currentMaxSites}`, color: '#b13b3b', fontSize: 10, position: 'insideEndTop' } }] : []), { yAxis: avgSites, lineStyle: { color: '#d9534f', type: 'dashed', width: 2 }, label: { formatter: `平均 ${avgSites.toFixed(1)}`, color: '#d9534f', fontSize: 10 } } ] }, label: { show: true, position: 'top', formatter: function(p) { return p.value; }, fontSize: 9, color: '#4a6a8a' } }]
         }, true);
         chartSitesInstance.resize();
 
@@ -985,9 +1295,10 @@
             '线路总货量': cluster.totalVolume,
             '车辆容量': cluster.capacity,
             '容量利用率': cluster.utilization,
-            '线路类型': cluster.isIsolated ? '孤立线路' : '聚合线路',
-            '状态': cluster.isValid ? '容量合格' : '超载',
-            '聚类主体': '卸货点',
+            '线路类型': cluster.routeKind === 'pickup' ? `集货·${cluster.ccName || ''}` : (cluster.isIsolated ? '孤立线路' : '聚合线路'),
+            '状态': cluster.isValid ? (cluster.overSites ? '站点超限' : '容量合格') : '超载',
+            '聚类主体': cluster.routeKind === 'pickup' ? '提货点' : '卸货点',
+            '所属卸货点': cluster.ccName || '',
             '卸货点列表': cluster.sites.map(site => ({
                 '站点代码': site.code,
                 '站点名称': site.name,
@@ -1158,8 +1469,8 @@
         let globalSeq = 1;
         clusterResults.forEach(cluster => {
             const routeCode = `Route${cluster.clusterId}`;
-            const typeText = cluster.isIsolated ? '孤立线路' : '聚合线路';
-            const statusText = cluster.isValid ? '容量合格' : '超载';
+            const typeText = cluster.routeKind === 'pickup' ? `集货·${cluster.ccName || ''}` : (cluster.isIsolated ? '孤立线路' : '聚合线路');
+            const statusText = cluster.isValid ? (cluster.overSites ? '站点超限' : '容量合格') : '超载';
             const vehicleCode = cluster.vehicle ? cluster.vehicle.code : '无';
             const odTasks = cluster.odTasks || [];
 
@@ -1198,15 +1509,16 @@
         // ---- 2. 线路汇总：以卸货点为主体 ----
         const routeRows = clusterResults.map(cluster => {
             const routeCode = `Route${cluster.clusterId}`;
-            const typeText = cluster.isIsolated ? '孤立线路' : '聚合线路';
-            const statusText = cluster.isValid ? '容量合格' : '超载';
+            const isCollect = cluster.routeKind === 'pickup';
+            const typeText = isCollect ? `集货·${cluster.ccName || ''}` : (cluster.isIsolated ? '孤立线路' : '聚合线路');
+            const statusText = cluster.isValid ? (cluster.overSites ? '站点超限' : '容量合格') : '超载';
             const vehicleCode = cluster.vehicle ? cluster.vehicle.code : '无';
             const odTasks = cluster.odTasks || [];
             
             // 提货点（去重）
             const pickups = [...new Set(odTasks.map(t => t.pickupName))].filter(Boolean);
             const pickupCodes = [...new Set(odTasks.map(t => t.code))].filter(Boolean);
-            // 卸货点（去重）—— 聚类主体
+            // 卸货点（去重）—— 配送模式的聚类主体
             const deliveries = [...new Set(cluster.sites.map(s => s.name))].filter(Boolean);
             const deliveryCodes = [...new Set(cluster.sites.map(s => s.code))].filter(Boolean);
             
@@ -1219,7 +1531,7 @@
                 ...odTasks.map(t => t.deliveryProvince)
             ].filter(Boolean))];
             
-            return {
+            const row = {
                 '线路代码': routeCode,
                 '线路类型': typeText,
                 '线路状态': statusText,
@@ -1227,16 +1539,24 @@
                 '车辆容量(m³)': parseFloat(cluster.capacity.toFixed(2)),
                 '线路总货量(m³)': parseFloat(cluster.totalVolume.toFixed(2)),
                 '容量利用率(%)': parseFloat(cluster.utilization.toFixed(1)),
-                '卸货点数量': cluster.sites.length,
                 'OD任务数': odTasks.length,
-                '关联提货点数量': pickups.length,
-                '卸货点列表（聚类主体）': deliveries.join(' | '),
-                '卸货点代码列表': deliveryCodes.join(' | '),
-                '关联提货点列表': pickups.join(' | '),
-                '关联提货点代码列表': pickupCodes.join(' | '),
                 '途径省份': allProvinces.join('、'),
                 '途径城市': allCities.join('、')
             };
+            if (isCollect) {
+                row['所属卸货点(CC)'] = cluster.ccName || '';
+                row['提货点数量'] = cluster.sites.length;
+                row['提货点列表（集货主体）'] = pickups.join(' | ');
+                row['提货点代码列表'] = pickupCodes.join(' | ');
+            } else {
+                row['卸货点数量'] = cluster.sites.length;
+                row['关联提货点数量'] = pickups.length;
+                row['卸货点列表（聚类主体）'] = deliveries.join(' | ');
+                row['卸货点代码列表'] = deliveryCodes.join(' | ');
+                row['关联提货点列表'] = pickups.join(' | ');
+                row['关联提货点代码列表'] = pickupCodes.join(' | ');
+            }
+            return row;
         });
 
         // ---- 3. 站点汇总：卸货点为主体 ----
@@ -1244,13 +1564,15 @@
         clusterResults.forEach(cluster => {
             const routeCode = `Route${cluster.clusterId}`;
             const vehicleCode = cluster.vehicle ? cluster.vehicle.code : '无';
+            const roleName = cluster.routeKind === 'pickup' ? '提货点（集货主体）' : '卸货点（聚类主体）';
             cluster.sites.forEach(site => {
-                const key = site.code;
+                const key = site.key || site.code;
                 if (!siteMap.has(key)) {
                     siteMap.set(key, {
                         '站点代码': site.code,
                         '站点名称': site.name,
-                        '站点角色': '卸货点（聚类主体）',
+                        '站点角色': roleName,
+                        '所属卸货点(CC)': site.ccName || '',
                         '省份': site.province || '',
                         '城市': site.city || '',
                         '地址': site.addr || '',
@@ -1523,7 +1845,8 @@
     //  初始化
     // ============================================================
     addLog('📋 请上传OD数据（提货点→卸货点）和车型参数，然后点击「运行聚类优化」', false);
-    addLog('🎯 当前聚类模式：以卸货点为核心（相同卸货点的OD任务聚合为同一线路）', false);
+    addLog('🎯 当前聚类模式：提货点（集货线路）——每个CC独立分组、按供应商地理聚成多条取货线路', false);
+    addLog('   如要做仓到客户的配送线路，把「聚类主体」切为「卸货点（配送线路）」', false);
     loadUpstreamSnapshots();
     loadClusterSnapshots();
 </script>
