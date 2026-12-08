@@ -204,6 +204,7 @@
             <label>最大迭代：</label><input type="number" id="maxIterations" value="200">
             <label>收敛阈值(km)：</label><input type="number" id="convergenceThreshold" value="0.001" step="0.0001">
             <label>站点数上限：</label><input type="number" id="maxSitesPerRoute" value="8" min="0" step="1" style="width:56px;" title="每条线路最多包含几个卸货点，填 0 表示不限">
+            <label>合并距离：</label><input type="number" id="mergeDistanceKm" value="20" min="0" step="1" style="width:56px;" title="未满载的小线路，可与该距离(km)内的邻近线路合并成一条；填 0 表示不做合并">
             <label>孤立阈值：</label><input type="number" id="isolationThreshold" value="5" step="0.5" style="width:60px;">
             <span class="param-hint">m³（单城市单卸货点且货量小于此值→单独成线）</span>
             <span class="param-hint" style="color:#2a7f6e;font-weight:600;">🎯 卸货点=配送线路 / 提货点=集货线路</span>
@@ -767,6 +768,63 @@
         return result;
     }
 
+    /**
+     * 合并未满载的零散线路
+     * 把货量小、位置近的线路并进附近的线路，前提是合并后：
+     * ① 仍能被一台现有车型装下；② 不超过站点数上限；③ 两线路中心距离 ≤ maxMergeKm。
+     * 专治「各子簇各自装箱、装不下的零头就地成线」：这些零头线路在不同子簇之间从不互相补位。
+     */
+    function mergeUnderfilledRoutes(routes, maxSites, maxMergeKm) {
+        if (!(maxMergeKm > 0) || !routes || routes.length < 2) return { routes: routes, merged: 0 };
+        const maxCap = Math.max(...vehicleData.map(v => v.capacity));
+        const list = routes.slice();
+
+        const refresh = r => {
+            r.totalVolume = r.sites.reduce((s, x) => s + x.volume, 0);
+            const v = getMatchingVehicle(r.totalVolume, vehicleData);
+            r.vehicle = v;
+            r.capacity = v ? v.capacity : 0;
+            r.utilization = v ? (r.totalVolume / v.capacity) * 100 : 0;
+            r.isValid = v ? r.totalVolume <= v.capacity : false;
+            const c = getClusterCenter(r.sites);
+            r._cx = c.lng; r._cy = c.lat;
+        };
+        list.forEach(refresh);
+
+        let merged = 0, guard = 0, changed = true;
+        while (changed && guard++ < 2000) {
+            changed = false;
+            list.sort((a, b) => a.totalVolume - b.totalVolume);
+            for (let i = 0; i < list.length; i++) {
+                const small = list[i];
+                if (small.utilization >= 85) continue;          // 已经比较满，不再合并
+                if (small.totalVolume <= 0) continue;
+                let bestJ = -1, bestDist = Infinity;
+                for (let j = 0; j < list.length; j++) {
+                    if (i === j) continue;
+                    const host = list[j];
+                    if (maxSites > 0 && host.sites.length + small.sites.length > maxSites) continue;
+                    const combVol = host.totalVolume + small.totalVolume;
+                    if (combVol > maxCap) continue;
+                    const v = getMatchingVehicle(combVol, vehicleData);
+                    if (!v || combVol > v.capacity) continue;
+                    const d = haversineDistance(small._cy, small._cx, host._cy, host._cx);
+                    if (d > maxMergeKm) continue;
+                    if (d < bestDist) { bestDist = d; bestJ = j; }
+                }
+                if (bestJ >= 0) {
+                    list[bestJ].sites.push(...small.sites);
+                    refresh(list[bestJ]);
+                    list.splice(i, 1);
+                    merged++;
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        return { routes: list, merged: merged };
+    }
+
     // ============================================================
     //  集货模式（提货点聚类）：供应商 → CC
     // ============================================================
@@ -882,7 +940,7 @@
         return routes;
     }
 
-    function runCollectionClustering(maxIter, threshold, maxSites) {
+    function runCollectionClustering(maxIter, threshold, maxSites, mergeKm) {
         const units = buildCollectionUnits();
         if (!units.length) {
             addLog('没有可用的提货点数据，无法生成集货线路', true);
@@ -902,7 +960,12 @@
         groups.forEach((groupUnits, ccKey) => {
             const ccName = groupUnits[0].ccName;
             const vol = groupUnits.reduce((s, u) => s + u.volume, 0);
-            const routes = clusterCollectionGroup(groupUnits, maxIter, threshold, maxSites);
+            let routes = clusterCollectionGroup(groupUnits, maxIter, threshold, maxSites);
+            const mergeRes = mergeUnderfilledRoutes(routes, maxSites, mergeKm);
+            routes = mergeRes.routes;
+            if (mergeRes.merged > 0) {
+                addLog(`   ${ccName}: 邻近未满载线路合并 ${mergeRes.merged} 条`, false);
+            }
             routes.forEach(r => {
                 r.routeKind = 'pickup';
                 r.ccKey = ccKey;
@@ -953,13 +1016,15 @@
         const maxSitesRaw = parseInt(document.getElementById('maxSitesPerRoute').value);
         const maxSites = (isNaN(maxSitesRaw) || maxSitesRaw < 0) ? 0 : maxSitesRaw;   // 0 = 不限
         currentMaxSites = maxSites;
+        const mergeKmRaw = parseFloat(document.getElementById('mergeDistanceKm').value);
+        const mergeKm = (isNaN(mergeKmRaw) || mergeKmRaw < 0) ? 0 : mergeKmRaw;        // 0 = 不合并
         const subjectEl = document.getElementById('clusterSubject');
         const subject = subjectEl ? subjectEl.value : 'delivery';
         currentSubject = subject;
 
         // 集货模式：以提货点为聚类主体，按 CC 分组生成取货线路
         if (subject === 'pickup') {
-            runCollectionClustering(maxIter, threshold, maxSites);
+            runCollectionClustering(maxIter, threshold, maxSites, mergeKm);
             return;
         }
 
@@ -1111,6 +1176,13 @@
                 isIsolated: true
             };
         });
+
+        // 合并邻近的未满载线路（孤立线路不参与，它本来就是刻意单独成线的）
+        const mergeRes = mergeUnderfilledRoutes(finalClusters, maxSites, mergeKm);
+        finalClusters = mergeRes.routes;
+        if (mergeRes.merged > 0) {
+            addLog(`🔗 邻近未满载线路合并 ${mergeRes.merged} 条`, false);
+        }
 
         finalClusters.push(...isolatedClusters);
         finalClusters.forEach((c, idx) => {
