@@ -236,26 +236,68 @@
 
     function importUpstreamData() {
         const id = document.getElementById('upstreamSnapshotSelect').value;
-        if (!id) return;
+        if (!id) { showToast('请先在下拉框里选择上游聚类结果'); return; }
         let s = [];
         try { s = JSON.parse(localStorage.getItem(UPSTREAM_KEY)) || []; } catch(e) {}
         const selected = s.find(i => i.id === id);
-        if (!selected) return;
+        if (!selected) { addLog('❌ 未找到所选快照，可能已在聚类页面被删除', true); return; }
 
-        let records = [];
-        for (const cluster of selected.data) {
-            const routeCode = cluster['线路代码'] || `Route${records.length+1}`;
-            for (const site of (cluster['站点列表'] || [])) {
-                let type = '中转点';
-                if ((site['站点名称']||'').includes('仓库')) type = '发货点';
-                else if ((site['站点名称']||'').includes('工厂')) type = '卸货点';
-                records.push({ routeCode, siteType: type, siteCode: site['站点代码'], siteName: site['站点名称'], siteAddr: site['站点地址'] || '', lng: parseFloat(site['经度']), lat: parseFloat(site['纬度']) });
+        const clusters = selected.data || [];
+        // ★ 兼容上游两种字段名：新版聚类快照写的是「卸货点列表」，老版本写「站点列表」
+        let records = [], routeCount = 0, skippedCoords = 0, noSiteClusters = 0, noHubClusters = 0;
+
+        clusters.forEach((cluster, idx) => {
+            const routeCode = cluster['线路代码'] || `Route${idx + 1}`;
+            const sites = cluster['站点列表'] || cluster['卸货点列表'] || [];
+            const tasks = cluster['OD任务列表'] || [];
+            if (!sites.length) { noSiteClusters++; addLog(`⚠️ ${routeCode} 没有站点明细，已跳过`, false); return; }
+
+            const isPickup = String(cluster['聚类主体'] || '').indexOf('提货') === 0;   // 集货：仓库(CC)→提货点→回仓库
+            const t0 = tasks[0] || {};
+            const hubName = isPickup ? (t0['卸货点名称'] || cluster['所属卸货点'] || '仓库/CC') : (t0['提货点名称'] || '仓库/CC');
+            const hubAddr = isPickup ? (t0['卸货点地址'] || '') : (t0['提货点地址'] || '');
+            const hubLng = parseFloat(isPickup ? t0['卸货点经度'] : t0['提货点经度']);
+            const hubLat = parseFloat(isPickup ? t0['卸货点纬度'] : t0['提货点纬度']);
+
+            let added = 0;
+            if (isFinite(hubLng) && isFinite(hubLat) && hubLng !== 0 && hubLat !== 0) {
+                records.push({ routeCode, siteType: '发货点', siteCode: 'HUB', siteName: hubName, siteAddr: hubAddr, lng: hubLng, lat: hubLat, isStart: true, backToHub: isPickup });
+                added++;
+            } else {
+                noHubClusters++;
             }
-        }
+
+            sites.forEach(site => {
+                const rawLng = site['经度'] !== undefined ? site['经度'] : site['lng'];
+                const rawLat = site['纬度'] !== undefined ? site['纬度'] : site['lat'];
+                const lng = parseFloat(rawLng), lat = parseFloat(rawLat);
+                if (!isFinite(lng) || !isFinite(lat) || (lng === 0 && lat === 0)) { skippedCoords++; return; }
+                records.push({
+                    routeCode,
+                    siteType: isPickup ? '提货点' : '卸货点',
+                    siteCode: site['站点代码'] || site['code'] || '',
+                    siteName: site['站点名称'] || site['name'] || '',
+                    siteAddr: site['站点地址'] || site['地址'] || site['addr'] || '',
+                    lng, lat
+                });
+                added++;
+            });
+            if (added) routeCount++;
+        });
+
         allSiteRecords = records;
         calcAllBtn.disabled = records.length < 2;
-        addLog(`✅ 导入 ${records.length} 个站点，请检查Key并点击计算`, false);
-        showToast('数据导入成功，请点击计算');
+
+        if (!records.length) {
+            addLog(`❌ 导入 0 个站点：快照「${selected.name}」共 ${clusters.length} 条线路，但一条站点明细也没解析出来。`, true);
+            addLog('   可能原因：①快照里的线路对象没有「站点列表/卸货点列表」字段 ②站点经纬度为空或为0 ③快照是在改造前的老页面保存的', true);
+            showToast('导入 0 个站点，请看日志');
+            return;
+        }
+        if (noHubClusters) addLog(`⚠️ 有 ${noHubClusters} 条线路缺仓库/CC坐标（OD任务里没有卸货点/提货点经纬度），这些线路只算站点之间的路段，不含仓到首站与回程`, true);
+        if (skippedCoords) addLog(`⚠️ 有 ${skippedCoords} 个站点经纬度为0或为空，已忽略`, false);
+        addLog(`✅ 导入 ${routeCount} 条线路 / ${records.length} 个站点；请确认高德Key后点击【计算所有线路】`, false);
+        showToast(`已导入 ${records.length} 个站点`);
     }
 
     async function parseExcel(file) {
@@ -316,7 +358,7 @@
                 continue;
             }
             
-            const sorted = findOptimalOrderFarToNear(validSites);
+            const sorted = buildRouteSequence(validSites);
             let results = [];
             for (let i = 0; i < sorted.length - 1; i++) {
                 const d = await getDistance(sorted[i], sorted[i+1], key);
@@ -329,6 +371,7 @@
 
         isRunning = false; calcAllBtn.disabled = false;
         if (abortFlag) return;
+        if (!allResults.length) { addLog('❌ 没有生成任何路段，请检查站点经纬度是否有效', true); return; }
         allDistanceResults = allResults;
         routeGroupedResults = routeGrouped;
 
@@ -368,6 +411,18 @@
         return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1-a));
     }
 
+    // 有仓库起点时：仓库 → 各站点由远及近 →（集货线路再回仓库）
+    function buildRouteSequence(sites) {
+        const hub = sites.find(s => s.isStart);
+        if (!hub) return findOptimalOrderFarToNear(sites);
+        const rest = sites.filter(s => !s.isStart)
+            .map(s => ({ ...s, dist: haversine(s.lat, s.lng, hub.lat, hub.lng) }))
+            .sort((a, b) => b.dist - a.dist);
+        const seq = [hub, ...rest];
+        if (hub.backToHub) seq.push({ ...hub, siteType: '卸货点', siteName: hub.siteName + '（回仓）', isReturn: true });
+        return seq;
+    }
+
     function findOptimalOrderFarToNear(sites) {
         if (sites.length <= 1) return sites;
         const dest = sites.find(s => /卸货|目的地/.test(s.siteType));
@@ -386,6 +441,7 @@
     }
 
     function renderCharts(results) {
+        if (!results.length) return;
         const routes = [...new Set(results.map(r => r.routeCode))];
         
         if (!chartTotalDistanceInstance) chartTotalDistanceInstance = echarts.init(document.getElementById('chartTotalDistance'));
