@@ -289,8 +289,12 @@
         calcAllBtn.disabled = records.length < 2;
 
         if (!records.length) {
+            const c0 = clusters[0] || {};
+            const probeSite = (c0['站点列表'] || c0['卸货点列表'] || [])[0];
             addLog(`❌ 导入 0 个站点：快照「${selected.name}」共 ${clusters.length} 条线路，但一条站点明细也没解析出来。`, true);
-            addLog('   可能原因：①快照里的线路对象没有「站点列表/卸货点列表」字段 ②站点经纬度为空或为0 ③快照是在改造前的老页面保存的', true);
+            addLog(`   第一条线路的字段：${Object.keys(c0).join('、') || '（空对象）'}`, true);
+            addLog(`   第一个站点：${probeSite ? JSON.stringify(probeSite).slice(0, 160) : '（没有站点数组）'}`, true);
+            addLog('   可能原因：①快照是老版本保存的，没写站点明细 ②站点经纬度为空或为0 ③页面还是旧代码', true);
             showToast('导入 0 个站点，请看日志');
             return;
         }
@@ -621,6 +625,7 @@
     loadUpstreamSnapshots();
     loadDistanceSnapshots();
     addLog('📋 请上传站点数据或导入聚类快照，并确认高德Key正确后，点击【计算所有线路】', false);
+    addLog('🏷️ 导入逻辑版本 v2（2026-12-09，兼容「卸货点列表」字段）', false);
 </script>
 </body>
 </html>
